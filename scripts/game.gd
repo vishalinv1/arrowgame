@@ -18,13 +18,11 @@ var dark := false
 var show_grid := true
 var vibration := true
 var sound := true
-var music := true
-var music_player: AudioStreamPlayer  # home screens
-var level_player: AudioStreamPlayer  # while playing
 var sounds := {}
 var played := false
 
 var arrows: Array[Dictionary] = []
+var removed: Array[Dictionary] = []
 var hinted: Dictionary = {}
 var buttons: Array = []
 var lives := 3
@@ -38,14 +36,6 @@ var grid := 6
 var SIZES: Array = []
 var board: Control  # clips the arrows to the card
 var pan := Vector2.ZERO
-const COSTS := {"remove": 60, "shield": 40, "auto": 120}
-const UNLOCK := {"shield": 5, "remove": 10, "auto": 20}  # level numbers
-var stock := {"remove": 1, "shield": 1, "auto": 1}  # free uses
-var used := {}  # each power works once per level
-var removing := false
-var shielded := false
-var auto_left := 0
-var auto_wait := 0.0
 var zoom := 1.0
 var base_cell := 42.0  # cell size at normal zoom
 var fingers := {}  # touches on screen, for pinching
@@ -65,7 +55,6 @@ func _ready() -> void:
 	board.draw.connect(_draw_board)
 	add_child(board)
 	_make_sounds()
-	_make_music()
 	_read_levels()
 	_load()
 	_daily_bonus()
@@ -76,14 +65,8 @@ func _ready() -> void:
 func _process(delta: float) -> void:
 	clock += delta
 	intro = minf(intro + delta * 1.8, 1.0)
-	var at_home := popup in ["menu", "settings", "help", "confirm", "confirm_reset"]
-	_set_playing(music_player, music and at_home)
-	# Silent on win and lose, so their jingles can be heard.
-	_set_playing(level_player, music and popup in ["", "pause"])
 	if popup == "":
 		seconds += delta
-		if auto_left > 0:
-			_auto_play(delta)
 	queue_redraw()
 
 
@@ -95,14 +78,11 @@ func _start() -> void:
 			old["tween"].kill()
 	arrows.clear()
 	flying.clear()
+	removed.clear()
 	hinted = {}
 	grid = SIZES[level]
 	pan = Vector2.ZERO
 	zoom = 1.0
-	used = {}
-	removing = false
-	shielded = false
-	auto_left = 0
 	for i in LEVELS[level].size():
 		arrows.append({"points": LEVELS[level][i], "move": 0.0, "bad": false,
 			"color": Color(ARROW_COLORS[i % ARROW_COLORS.size()])})
@@ -114,9 +94,6 @@ func _start() -> void:
 	message = "Tap an arrow to set it free"
 	if grid > 7:
 		message = "Drag to move, pinch to zoom"
-	for kind in UNLOCK:
-		if level + 1 == UNLOCK[kind] and cleared <= level:
-			message = "New power unlocked: %s!" % kind.capitalize()
 	queue_redraw()
 
 
@@ -158,60 +135,6 @@ func _play(key: String) -> void:
 		sounds[key].play()
 
 
-func _set_playing(player: AudioStreamPlayer, wanted: bool) -> void:
-	if player == null or player.playing == wanted:
-		return
-	if wanted:
-		player.play()
-	else:
-		player.stop()
-
-
-func _make_music() -> void:
-	# Home: bright and lively. Levels: slower, lower and quieter.
-	music_player = _make_tune("res://sounds/music.ogg",
-		[[262.0, 330.0, 392.0], [220.0, 262.0, 330.0], [175.0, 220.0, 262.0], [196.0, 247.0, 294.0]],
-		[0, 1, 2, 1, 0, 1, 2, 1], 0.3, 2.0, 5000.0)
-	level_player = _make_tune("res://sounds/level.ogg",
-		[[147.0, 175.0, 220.0], [117.0, 147.0, 175.0], [131.0, 165.0, 196.0], [110.0, 139.0, 165.0]],
-		[0, 2, 1, 2], 0.75, 2.0, 2800.0)
-
-
-# Your own .ogg file is used instead of the built-in tune if it exists.
-func _make_tune(path: String, chords: Array, pattern: Array, length: float,
-		pitch: float, loudness: float) -> AudioStreamPlayer:
-	var player := AudioStreamPlayer.new()
-	add_child(player)
-	if ResourceLoader.exists(path):
-		var track: AudioStreamOggVorbis = load(path)
-		track.loop = true
-		player.stream = track
-		return player
-
-	var rate := 22050
-	var beat := int(rate * length)
-	var data := PackedByteArray()
-	data.resize(chords.size() * pattern.size() * beat * 2)
-	var at := 0
-	for chord in chords:
-		for step in pattern:
-			for i in beat:
-				var t := float(i) / rate
-				var fade: float = minf(t / 0.04, 1.0) * (1.0 - float(i) / beat)
-				var value: float = sin(TAU * chord[step] * pitch * t) * 0.6 \
-					+ sin(TAU * chord[0] * 0.5 * pitch * t) * 0.4
-				data.encode_s16(at, int(value * fade * loudness))
-				at += 2
-	var stream := AudioStreamWAV.new()
-	stream.format = AudioStreamWAV.FORMAT_16_BITS
-	stream.mix_rate = rate
-	stream.data = data
-	stream.loop_mode = AudioStreamWAV.LOOP_FORWARD
-	stream.loop_end = at / 2
-	player.stream = stream
-	return player
-
-
 # ---------- LEVELS ----------
 
 func _read_levels() -> void:
@@ -236,7 +159,7 @@ func _read_levels() -> void:
 
 func _save() -> void:
 	var file := ConfigFile.new()
-	for key in ["level", "coins", "hints", "dark", "show_grid", "vibration", "played", "sound", "cleared", "last_daily", "stock", "music"]:
+	for key in ["level", "coins", "hints", "dark", "show_grid", "vibration", "played", "sound", "cleared", "last_daily"]:
 		file.set_value("game", key, get(key))
 	file.save(SAVE_PATH)
 
@@ -245,7 +168,7 @@ func _load() -> void:
 	var file := ConfigFile.new()
 	if file.load(SAVE_PATH) != OK:
 		return
-	for key in ["level", "coins", "hints", "dark", "show_grid", "vibration", "played", "sound", "cleared", "last_daily", "stock", "music"]:
+	for key in ["level", "coins", "hints", "dark", "show_grid", "vibration", "played", "sound", "cleared", "last_daily"]:
 		set(key, file.get_value("game", key, get(key)))
 	level = clampi(level, 0, LEVELS.size() - 1)
 	cleared = maxi(cleared, level)
@@ -351,7 +274,7 @@ func _draw() -> void:
 	buttons.clear()
 	board.visible = popup == ""
 	_draw_background()
-	if popup in ["menu", "settings", "help", "confirm", "confirm_reset"]:
+	if popup in ["menu", "settings", "help", "confirm"]:
 		_draw_menu()
 		return
 
@@ -378,7 +301,7 @@ func _draw() -> void:
 	_label(hearts, Rect2(0, 142, size.x, 30), 27 + beat, Color("#F43F55"))
 
 	# Edge-to-edge play area between the hearts and the buttons.
-	var area := Rect2(0, 182, size.x, size.y - 378.0)
+	var area := Rect2(0, 182, size.x, size.y - 312.0)
 	draw_rect(area, Color.WHITE)
 	board.position = area.position
 	board.size = area.size
@@ -389,41 +312,13 @@ func _draw() -> void:
 
 	_label(message, Rect2(0, area.end.y + 6, size.x, 24), 17, Color.WHITE)
 
-	var names := {"remove": "Remove", "shield": "Shield", "auto": "Auto"}
-	var x := 12.0
-	for kind in names:
-		var rect := Rect2(x, size.y - 158.0, third, 58)
-		var text: String = names[kind]
-		var paid := false
-		if not _unlocked(kind):
-			text = "%s  Lv %d" % [names[kind], UNLOCK[kind]]
-		elif kind == "remove" and removing:
-			text = "Cancel"
-		elif kind == "shield" and shielded:
-			text = "Shield ON"
-		elif used.has(kind):
-			text = "Used"
-		elif stock[kind] > 0:
-			text += "  x%d" % stock[kind]
-		else:
-			paid = true
-		_button(rect, "", _use_power.bind(kind))
-		var faded := used.has(kind) or not _unlocked(kind)
-		_power_icon(kind, rect.position + Vector2(third / 2.0, 20), faded)
-		var bottom := Rect2(rect.position + Vector2(0, 34), Vector2(third, 22))
-		if paid:
-			_icon_label("%s  %d" % [text, COSTS[kind]], bottom, 13, _ink(), "coin", true)
-		else:
-			_label(text, bottom, 13, _ink())
-		x += third + 12.0
-
 	var y := size.y - 88.0
-	var half := (size.x - 36.0) / 2.0
-	var hint_rect := Rect2(12, y, half, 58)
-	_button(hint_rect, "Hint (%d)" % hints if hints > 0 else "", _hint, true)
+	_button(Rect2(12, y, third, 58), "Undo", _undo)
+	_button(Rect2(24 + third, y, third, 58),
+		"Hint (%d)" % hints if hints > 0 else "", _hint, true)
 	if hints == 0:
-		_icon_label("Hint  20", hint_rect, 18, Color.WHITE, "coin", true)
-	_button(Rect2(24 + half, y, half, 58), "Restart", _restart)
+		_icon_label("Hint  20", Rect2(24 + third, y, third, 58), 18, Color.WHITE, "coin", true)
+	_button(Rect2(36 + third * 2, y, third, 58), "Restart", _restart)
 
 	if popup != "":
 		_draw_popup()
@@ -432,92 +327,6 @@ func _draw() -> void:
 # Positions are measured inside the board view.
 func _screen(p: Vector2i) -> Vector2:
 	return Vector2(20, 20) + pan + Vector2(p) * cell
-
-
-# ---------- POWERS ----------
-
-# Drawn in code so the icons look the same on every phone.
-func _power_icon(kind: String, c: Vector2, faded: bool) -> void:
-	var colors := {"remove": Color("#F43F55"), "shield": Color("#3B9BFF"), "auto": Color("#FFB020")}
-	var color: Color = Color("#8A90A8") if faded else colors[kind]
-	if kind == "shield":
-		draw_colored_polygon(PackedVector2Array([
-			c + Vector2(0, -13), c + Vector2(12, -8), c + Vector2(9, 6),
-			c + Vector2(0, 13), c + Vector2(-9, 6), c + Vector2(-12, -8)]), color)
-		draw_polyline(PackedVector2Array([
-			c + Vector2(-5, 0), c + Vector2(-1, 4), c + Vector2(6, -4)]), Color.WHITE, 2.5, true)
-	elif kind == "remove":  # a bomb
-		draw_circle(c + Vector2(-2, 3), 10.0, color)
-		draw_line(c + Vector2(4, -4), c + Vector2(9, -10), color, 4.0, true)
-		draw_circle(c + Vector2(11, -12), 3.5, Color("#FFD23F"))
-	else:  # a lightning bolt
-		draw_colored_polygon(PackedVector2Array([
-			c + Vector2(3, -14), c + Vector2(-9, 3), c + Vector2(-1, 3),
-			c + Vector2(-3, 14), c + Vector2(9, -3), c + Vector2(1, -3)]), color)
-
-
-# Stays unlocked once the player has reached that level.
-func _unlocked(kind: String) -> bool:
-	return maxi(level, cleared) + 1 >= UNLOCK[kind]
-
-
-func _can_pay(kind: String) -> bool:
-	if not _unlocked(kind):
-		message = "Unlocks at level %d" % UNLOCK[kind]
-		return false
-	if used.has(kind):
-		message = "Only once per level"
-		return false
-	if stock[kind] <= 0 and coins < COSTS[kind]:
-		message = "Not enough coins"
-		return false
-	return true
-
-
-func _pay(kind: String) -> void:
-	if stock[kind] > 0:
-		stock[kind] -= 1
-	else:
-		coins -= COSTS[kind]
-	used[kind] = true
-	_save()
-
-
-func _use_power(kind: String) -> void:
-	if kind == "remove" and removing:
-		removing = false
-		message = "Remove cancelled"
-		return
-	if lives <= 0 or not _can_pay(kind):
-		return
-	if kind == "remove":
-		removing = true
-		message = "Tap any arrow to remove it"
-		return
-	_pay(kind)
-	removing = false
-	if kind == "shield":
-		shielded = true
-		message = "Your next mistake is free"
-	else:
-		# At most 10 moves, and never more than half of what is left.
-		auto_left = mini(10, ceili(arrows.size() / 2.0))
-		message = "Auto play!"
-
-
-func _auto_play(delta: float) -> void:
-	auto_wait -= delta
-	if auto_wait > 0.0:
-		return
-	for arrow in arrows:
-		if not arrow.get("moving", false) and _blocked_at(arrow) == 0:
-			var head: Vector2i = arrow["points"][-1]
-			pan = board.size / 2.0 - Vector2(20, 20) - Vector2(head) * cell
-			_clamp_pan()
-			_try_escape(arrow)
-			auto_left -= 1
-			auto_wait = 0.6
-			return
 
 
 # ---------- ZOOM ----------
@@ -627,7 +436,7 @@ func _draw_arrow(arrow: Dictionary) -> void:
 func _draw_popup() -> void:
 	buttons.clear()
 	draw_rect(Rect2(Vector2.ZERO, size), Color(0, 0, 0, 0.5))
-	var box := Rect2(size.x / 2.0 - 150, size.y / 2.0 - 280, 300, 560)
+	var box := Rect2(size.x / 2.0 - 150, size.y / 2.0 - 250, 300, 500)
 	_box(box, _panel(), 28)
 	var titles := {"pause": "Paused", "win": "Level Complete!", "lose": "Out of Lives"}
 	if popup == "win" and level == LEVELS.size() - 1:
@@ -649,8 +458,6 @@ func _draw_popup() -> void:
 		r.position += step
 		_button(r, "Sound: " + ("On" if sound else "Off"), _toggle.bind("sound"))
 		r.position += step
-		_button(r, "Music: " + ("On" if music else "Off"), _toggle.bind("music"))
-		r.position += step
 		_button(r, "Home", _go.bind("menu"))
 	elif popup == "win":
 		var stars := ""
@@ -671,6 +478,7 @@ func _draw_popup() -> void:
 		_button(r, "Replay", _restart)
 		_draw_confetti()
 	else:
+		r.position += step
 		_button(r, "Try Again", _restart, true)
 
 
@@ -678,7 +486,6 @@ func _draw_popup() -> void:
 
 func _draw_menu() -> void:
 	if popup == "menu":
-		_draw_scenery()
 		_draw_flying_arrows()
 		_draw_logo(Vector2(size.x / 2.0, size.y * 0.11 + sin(clock * 2.0) * 5.0))
 		_label("ARROW", Rect2(0, size.y * 0.18, size.x, 50), 50, Color.WHITE)
@@ -690,14 +497,10 @@ func _draw_menu() -> void:
 
 	if popup == "menu":
 		r.position.y = size.y * 0.37
-		r.size.y = 52
-		step = Vector2(0, 62)  # five buttons need to sit closer
 		if played:
 			_menu_button(r, "Continue  •  Level %d" % (level + 1), "➤", _restart, true)
 			r.position += step
 		_menu_button(r, "New Game", "+", _ask_new_game, not played)
-		r.position += step
-		_menu_button(r, "Reset", "×", _go.bind("confirm_reset"))
 		r.position += step
 		_menu_button(r, "Settings", "⚙", _go.bind("settings"))
 		r.position += step
@@ -713,22 +516,12 @@ func _draw_menu() -> void:
 		_button(r, "Vibration: " + ("On" if vibration else "Off"), _toggle.bind("vibration"))
 		r.position += step
 		_button(r, "Sound: " + ("On" if sound else "Off"), _toggle.bind("sound"))
-		r.position += step
-		_button(r, "Music: " + ("On" if music else "Off"), _toggle.bind("music"))
 	elif popup == "help":
 		var lines := ["Tap an arrow to move it forward.", "It escapes if its path is clear.",
 			"Hitting another arrow costs a life.", "Clear every arrow to win."]
 		for line in lines:
 			_label(line, Rect2(0, r.position.y, size.x, 30), 17, Color.WHITE)
 			r.position.y += 36
-		var version: String = ProjectSettings.get_setting("application/config/version", "")
-		if version == "":
-			version = "1.0.0"
-		_label("Version " + version, Rect2(0, size.y - 145, size.x, 24), 14, Color(1, 1, 1, 0.75))
-	elif popup == "confirm_reset":
-		_label("Erase all progress and coins?", Rect2(0, r.position.y, size.x, 30), 18, Color.WHITE)
-		r.position += step
-		_button(r, "Yes, reset everything", _reset_all, true)
 	else:
 		_label("Start again from Level 1?", Rect2(0, r.position.y, size.x, 30), 18, Color.WHITE)
 		r.position += step
@@ -750,7 +543,7 @@ func _ask_new_game() -> void:
 
 
 func _new_game() -> void:
-	level = 0
+	level = 70
 	played = true
 	_save()
 	_start()
@@ -764,43 +557,12 @@ func _draw_arrow_icon(center: Vector2, dir: Vector2, length: float, color: Color
 		tip, tip - dir * length * 0.35 + side, tip - dir * length * 0.35 - side]), color)
 
 
-func _draw_scenery() -> void:
-	# Slowly turning light rays behind the logo.
-	var center := Vector2(size.x / 2.0, size.y * 0.11)
-	for i in 12:
-		var angle := clock * 0.15 + i * TAU / 12.0
-		draw_colored_polygon(PackedVector2Array([center,
-			center + Vector2.from_angle(angle) * size.y,
-			center + Vector2.from_angle(angle + 0.22) * size.y]), Color(1, 1, 1, 0.05))
-
-	# Twinkling four-point sparkles.
-	for i in 22:
-		var p := Vector2(fposmod(i * 149.0, size.x), fposmod(i * 211.0, size.y * 0.8))
-		var r := 3.0 + 5.0 * absf(sin(clock * 1.8 + i))
-		var color := Color(1, 0.95, 0.7, 0.75)
-		draw_line(p - Vector2(r, 0), p + Vector2(r, 0), color, 1.5, true)
-		draw_line(p - Vector2(0, r), p + Vector2(0, r), color, 1.5, true)
-
-	# Three layers of rolling waves along the bottom.
-	var waves := [Color("#8B5CF6"), Color("#EC4899"), Color("#3B2A8C")]
-	for layer in 3:
-		var points := PackedVector2Array()
-		for i in 25:
-			var x := size.x * i / 24.0
-			var y := size.y - 130.0 + layer * 38.0 + sin(x * 0.02 + clock * (1.2 + layer * 0.5) + layer * 2.0) * 16.0
-			points.append(Vector2(x, y))
-		points.append(size)
-		points.append(Vector2(0, size.y))
-		draw_colored_polygon(points, Color(waves[layer], 0.45 + layer * 0.15))
-
-
 func _draw_flying_arrows() -> void:
-	var colors := [Color("#FFD23F"), Color("#FF8A3D"), Color("#FF6FB5"), Color("#5EF2C2")]
 	for i in 8:
 		var dir := Vector2.RIGHT if i % 2 == 0 else Vector2.LEFT
 		var x := fposmod(clock * (25 + i * 6) * dir.x + i * 113.0, size.x + 120.0) - 60.0
 		var y := size.y * (0.06 + i * 0.12)
-		_draw_arrow_icon(Vector2(x, y), dir, 46.0, Color(colors[i % 4], 0.45))
+		_draw_arrow_icon(Vector2(x, y), dir, 46.0, Color(1, 1, 1, 0.1))
 
 
 func _draw_logo(center: Vector2) -> void:
@@ -810,9 +572,7 @@ func _draw_logo(center: Vector2) -> void:
 
 
 func _menu_button(rect: Rect2, value: String, icon: String, action: Callable, primary := false) -> void:
-	_button(rect, "", action, primary)
-	_label(value, Rect2(rect.position + Vector2(50, 0), rect.size - Vector2(58, 0)), 18,
-		Color.WHITE if primary else _ink())
+	_button(rect, value, action, primary)
 	var center := Vector2(rect.position.x + 30, rect.get_center().y)
 	draw_circle(center, 17.0, Color.WHITE if primary else Color("#6A4CF5"))
 	_label(icon, Rect2(center - Vector2(17, 17), Vector2(34, 34)), 18,
@@ -833,20 +593,6 @@ func _draw_progress() -> void:
 	var bar := Rect2(card.position + Vector2(20, 50), Vector2(240, 12))
 	draw_rect(bar, Color(0.5, 0.55, 0.7, 0.3))
 	draw_rect(Rect2(bar.position, Vector2(bar.size.x * done / LEVELS.size(), 12)), Color("#16C784"))
-
-
-# Back to a fresh install. Settings such as theme and sound are kept.
-func _reset_all() -> void:
-	level = 0
-	coins = 112
-	hints = 3
-	cleared = 0
-	stock = {"remove": 1, "shield": 1, "auto": 1}
-	played = false
-	daily_text = ""
-	_save()
-	_start()
-	popup = "menu"
 
 
 # ---------- INPUT AND ACTIONS ----------
@@ -899,12 +645,7 @@ func _gui_input(event: InputEvent) -> void:
 				nearest = d
 				best = arrow
 	if not best.is_empty():
-		if removing and _can_pay("remove"):
-			_pay("remove")
-			removing = false
-			_try_escape(best, true)
-		else:
-			_try_escape(best)
+		_try_escape(best)
 
 
 func _open_pause() -> void:
@@ -928,6 +669,20 @@ func _next() -> void:
 	level = (level + 1) % LEVELS.size()
 	_save()
 	_start()
+
+
+func _undo() -> void:
+	if removed.is_empty():
+		message = "Nothing to undo"
+		return
+	var arrow: Dictionary = removed.pop_back()
+	arrow["tween"].kill()
+	arrow["moving"] = false
+	flying.erase(arrow)
+	arrow["move"] = 0.0
+	arrows.append(arrow)
+	hinted = {}
+	message = "Arrow restored"
 
 
 func _hint() -> void:
@@ -974,11 +729,11 @@ func _move(value: float, arrow: Dictionary) -> void:
 	queue_redraw()
 
 
-func _try_escape(arrow: Dictionary, force := false) -> void:
+func _try_escape(arrow: Dictionary) -> void:
 	hinted = {}
 	moves += 1
 	arrow["moving"] = true
-	var block := 0 if force else _blocked_at(arrow)
+	var block := _blocked_at(arrow)
 	var tween := create_tween()
 	arrow["tween"] = tween
 	var motion := _move.bind(arrow)
@@ -989,6 +744,7 @@ func _try_escape(arrow: Dictionary, force := false) -> void:
 		# Free the path at once, so the next arrow can be tapped.
 		arrows.erase(arrow)
 		flying.append(arrow)
+		removed.append(arrow)
 		tween.tween_method(motion, 0.0, size.y + cell * grid, 1.2).set_ease(Tween.EASE_IN)
 		tween.tween_callback(_escaped.bind(arrow))
 	else:
@@ -1003,10 +759,7 @@ func _try_escape(arrow: Dictionary, force := false) -> void:
 
 func _crash(arrow: Dictionary) -> void:
 	arrow["bad"] = true
-	if shielded and not arrow.get("hit", false):
-		shielded = false
-		message = "Shield saved your life!"
-	elif not arrow.get("hit", false):
+	if not arrow.get("hit", false):
 		arrow["hit"] = true
 		lives -= 1
 	_play("crash")
