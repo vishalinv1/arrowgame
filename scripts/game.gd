@@ -1,6 +1,6 @@
 extends Control
 
-const GRID := 6
+const MIN_CELL := 42.0  # smaller than this is hard to tap
 const SAVE_PATH := "user://save.cfg"
 
 const ARROW_COLORS := ["#000000"]
@@ -9,6 +9,10 @@ var LEVELS: Array = []
 var NAMES: Array = []
 var level := 0
 var coins := 112
+var cleared := 0  # levels already paid for
+var last_daily := ""
+var daily_text := ""
+var reward := 0
 var hints := 3
 var dark := false
 var show_grid := true
@@ -27,8 +31,17 @@ var seconds := 0.0
 var flying: Array[Dictionary] = []  # escaped, still on screen
 var popup := ""  # "", "pause", "win" or "lose"
 var message := ""
-var origin := Vector2.ZERO
 var cell := 1.0
+var grid := 6
+var SIZES: Array = []
+var board: Control  # clips the arrows to the card
+var pan := Vector2.ZERO
+var zoom := 1.0
+var base_cell := 42.0  # cell size at normal zoom
+var fingers := {}  # touches on screen, for pinching
+var press_at := Vector2.ZERO
+var pressing := false
+var dragging := false
 var clock := 0.0
 var intro := 0.0
 
@@ -36,9 +49,15 @@ var intro := 0.0
 func _ready() -> void:
 	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	resized.connect(queue_redraw)
+	board = Control.new()
+	board.clip_contents = true
+	board.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	board.draw.connect(_draw_board)
+	add_child(board)
 	_make_sounds()
 	_read_levels()
 	_load()
+	_daily_bonus()
 	_start()
 	popup = "menu"
 
@@ -52,6 +71,8 @@ func _process(delta: float) -> void:
 
 
 func _start() -> void:
+	if popup != "":
+		daily_text = ""
 	for old in arrows + flying:
 		if old.has("tween"):
 			old["tween"].kill()
@@ -59,6 +80,9 @@ func _start() -> void:
 	flying.clear()
 	removed.clear()
 	hinted = {}
+	grid = SIZES[level]
+	pan = Vector2.ZERO
+	zoom = 1.0
 	for i in LEVELS[level].size():
 		arrows.append({"points": LEVELS[level][i], "move": 0.0, "bad": false,
 			"color": Color(ARROW_COLORS[i % ARROW_COLORS.size()])})
@@ -68,6 +92,8 @@ func _start() -> void:
 	popup = ""
 	intro = 0.0
 	message = "Tap an arrow to set it free"
+	if grid > 7:
+		message = "Drag to move, pinch to zoom"
 	queue_redraw()
 
 
@@ -126,13 +152,14 @@ func _read_levels() -> void:
 			level_arrows.append(points)
 		LEVELS.append(level_arrows)
 		NAMES.append(entry["difficulty"])
+		SIZES.append(int(entry.get("size", 6)))
 
 
 # ---------- SAVE ----------
 
 func _save() -> void:
 	var file := ConfigFile.new()
-	for key in ["level", "coins", "hints", "dark", "show_grid", "vibration", "played", "sound"]:
+	for key in ["level", "coins", "hints", "dark", "show_grid", "vibration", "played", "sound", "cleared", "last_daily"]:
 		file.set_value("game", key, get(key))
 	file.save(SAVE_PATH)
 
@@ -141,9 +168,49 @@ func _load() -> void:
 	var file := ConfigFile.new()
 	if file.load(SAVE_PATH) != OK:
 		return
-	for key in ["level", "coins", "hints", "dark", "show_grid", "vibration", "played", "sound"]:
+	for key in ["level", "coins", "hints", "dark", "show_grid", "vibration", "played", "sound", "cleared", "last_daily"]:
 		set(key, file.get_value("game", key, get(key)))
 	level = clampi(level, 0, LEVELS.size() - 1)
+	cleared = maxi(cleared, level)
+
+
+# ---------- REWARDS AND ICONS ----------
+
+func _daily_bonus() -> void:
+	var today := Time.get_date_string_from_system()
+	if today > last_daily:
+		last_daily = today
+		coins += 25
+		daily_text = "Daily bonus: +25"
+		_save()
+
+
+func _coin(center: Vector2, radius: float) -> void:
+	draw_circle(center, radius, Color("#D98E04"))
+	draw_circle(center, radius * 0.82, Color("#FFD23F"))
+	draw_arc(center, radius * 0.5, 0.0, TAU, 24, Color("#D98E04"), 2.0, true)
+
+
+func _clock(center: Vector2, radius: float, color: Color) -> void:
+	draw_arc(center, radius, 0.0, TAU, 32, color, 2.0, true)
+	draw_line(center, center + Vector2(0, -radius * 0.65), color, 2.0, true)
+	draw_line(center, center + Vector2(radius * 0.5, 0), color, 2.0, true)
+
+
+# Centres an icon and a text together. The coin goes after "Hint".
+func _icon_label(value: String, rect: Rect2, font_size: int, color: Color,
+		icon: String, after := false) -> void:
+	var width := ThemeDB.fallback_font.get_string_size(
+		value, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x
+	var left := rect.get_center().x - (width + 26.0) / 2.0
+	var icon_x := left + width + 17.0 if after else left + 9.0
+	var text_x := left if after else left + 26.0
+	var center := Vector2(icon_x, rect.get_center().y)
+	if icon == "coin":
+		_coin(center, 10.0)
+	else:
+		_clock(center, 9.0, color)
+	_label(value, Rect2(text_x, rect.position.y, width, rect.size.y), font_size, color)
 
 
 # ---------- DRAWING ----------
@@ -205,6 +272,7 @@ func _button(rect: Rect2, value: String, action: Callable, primary := false) -> 
 
 func _draw() -> void:
 	buttons.clear()
+	board.visible = popup == ""
 	_draw_background()
 	if popup in ["menu", "settings", "help", "confirm"]:
 		_draw_menu()
@@ -215,12 +283,15 @@ func _draw() -> void:
 	_button(Rect2(size.x - 64, 26, 48, 48), "II", _open_pause)
 
 	var third := (size.x - 48.0) / 3.0
-	var stats := ["Coins %d" % coins, "Moves %d" % moves,
+	var stats := [str(coins), "Moves %d" % moves,
 		"%02d:%02d" % [int(seconds) / 60, int(seconds) % 60]]
 	for i in 3:
 		var rect := Rect2(12 + i * (third + 12), 92, third, 40)
 		_box(rect, _panel(), 12)
-		_label(stats[i], rect, 15, _ink())
+		if i == 1:
+			_label(stats[i], rect, 15, _ink())
+		else:
+			_icon_label(stats[i], rect, 16, _ink(), "coin" if i == 0 else "clock")
 
 	var hearts := ""
 	for i in 3:
@@ -229,35 +300,88 @@ func _draw() -> void:
 	var beat := int(maxf(sin(clock * 9.0), 0.0) * 5.0) if lives == 1 else 0
 	_label(hearts, Rect2(0, 142, size.x, 30), 27 + beat, Color("#F43F55"))
 
-	var side := minf(size.x - 24.0, size.y - 320.0)
-	var card := Rect2((size.x - side) / 2.0, 180.0 + (size.y - 320.0 - side) / 2.0, side, side)
-	card.position.y += pow(1.0 - intro, 3) * 90.0
-	_box(card.grow(5), Color(1, 1, 1, 0.35), 28)
-	_box(card, Color.WHITE, 24)
-	origin = card.position + Vector2(24, 24)
-	cell = (side - 48.0) / GRID
+	# Edge-to-edge play area between the hearts and the buttons.
+	var area := Rect2(0, 182, size.x, size.y - 312.0)
+	draw_rect(area, Color.WHITE)
+	board.position = area.position
+	board.size = area.size
+	base_cell = maxf(_fit_cell(), MIN_CELL)
+	cell = base_cell * zoom
+	_clamp_pan()
+	board.queue_redraw()
 
-	if show_grid:
-		for x in GRID + 1:
-			for y in GRID + 1:
-				draw_circle(_screen(Vector2i(x, y)), 3.0, Color("#7C88A855"))
-	for arrow in arrows + flying:
-		_draw_arrow(arrow)
-
-	_label(message, Rect2(0, card.end.y + 8, size.x, 24), 17, Color.WHITE)
+	_label(message, Rect2(0, area.end.y + 6, size.x, 24), 17, Color.WHITE)
 
 	var y := size.y - 88.0
 	_button(Rect2(12, y, third, 58), "Undo", _undo)
 	_button(Rect2(24 + third, y, third, 58),
-		"Hint (%d)" % hints if hints > 0 else "Hint: 20c", _hint, true)
+		"Hint (%d)" % hints if hints > 0 else "", _hint, true)
+	if hints == 0:
+		_icon_label("Hint  20", Rect2(24 + third, y, third, 58), 18, Color.WHITE, "coin", true)
 	_button(Rect2(36 + third * 2, y, third, 58), "Restart", _restart)
 
 	if popup != "":
 		_draw_popup()
 
 
+# Positions are measured inside the board view.
 func _screen(p: Vector2i) -> Vector2:
-	return origin + Vector2(p) * cell
+	return Vector2(20, 20) + pan + Vector2(p) * cell
+
+
+# ---------- ZOOM ----------
+
+# Cell size that shows the whole board.
+func _fit_cell() -> float:
+	return (minf(board.size.x, board.size.y) - 40.0) / grid
+
+
+# Zooms while keeping the point under the fingers in place.
+func _set_zoom(value: float, focus: Vector2) -> void:
+	var smallest := minf(0.7, _fit_cell() / base_cell)
+	var old := cell
+	zoom = clampf(value, smallest, 2.2)
+	cell = base_cell * zoom
+	var local := focus - board.position - Vector2(20, 20)
+	pan = local - (local - pan) * (cell / old)
+	_clamp_pan()
+
+
+func _input(event: InputEvent) -> void:
+	if event is InputEventScreenTouch:
+		if event.pressed:
+			fingers[event.index] = event.position
+		else:
+			fingers.erase(event.index)
+		if fingers.size() >= 2:
+			dragging = true  # a pinch is never a tap
+	elif event is InputEventScreenDrag and fingers.has(event.index):
+		if fingers.size() == 2 and popup == "":
+			var before: Array = fingers.values()
+			fingers[event.index] = event.position
+			var after: Array = fingers.values()
+			var old_gap: float = before[0].distance_to(before[1])
+			if old_gap > 10.0:
+				_set_zoom(zoom * after[0].distance_to(after[1]) / old_gap,
+					(after[0] + after[1]) / 2.0)
+		else:
+			fingers[event.index] = event.position
+
+
+# Centres a small board; lets a big one be dragged to its edges.
+func _clamp_pan() -> void:
+	var slack := board.size - Vector2(40, 40) - Vector2(grid, grid) * cell
+	pan.x = slack.x / 2.0 if slack.x > 0.0 else clampf(pan.x, slack.x, 0.0)
+	pan.y = slack.y / 2.0 if slack.y > 0.0 else clampf(pan.y, slack.y, 0.0)
+
+
+func _draw_board() -> void:
+	if show_grid:
+		for x in grid + 1:
+			for y in grid + 1:
+				board.draw_circle(_screen(Vector2i(x, y)), 3.0, Color("#7C88A855"))
+	for arrow in arrows + flying:
+		_draw_arrow(arrow)
 
 
 func _draw_arrow(arrow: Dictionary) -> void:
@@ -265,6 +389,7 @@ func _draw_arrow(arrow: Dictionary) -> void:
 	var head: Vector2 = _screen(points[-1])
 	var dir: Vector2 = Vector2(points[-1] - points[-2]).normalized()
 	var move: float = arrow["move"]
+	var k := clampf(cell / 48.0, 0.45, 1.4)  # thickness
 	var line := PackedVector2Array()
 
 	# The body follows the head along its own path, like a snake.
@@ -293,19 +418,19 @@ func _draw_arrow(arrow: Dictionary) -> void:
 		color = Color("#F43F55")
 	elif is_same(arrow, hinted):
 		color = Color("#16C784")
-		draw_circle(line[0], 22.0 + sin(clock * 7.0) * 6.0, Color(color, 0.3))
+		board.draw_circle(line[0], 22.0 + sin(clock * 7.0) * 6.0, Color(color, 0.3))
 
 	var shadow := PackedVector2Array()
 	for p in line:
 		shadow.append(p + Vector2(0, 6))
-	draw_polyline(shadow, Color(0, 0, 0, 0.14), 9.0, true)
-	draw_polyline(line, color, 9.0, true)
+	board.draw_polyline(shadow, Color(0, 0, 0, 0.14), 9.0 * k, true)
+	board.draw_polyline(line, color, 9.0 * k, true)
 	for p in line:
-		draw_circle(p, 4.5, color)
-	var side_dir := dir.orthogonal() * 12.0
-	draw_colored_polygon(PackedVector2Array([
-		line[0] + dir * 12.0, line[0] - dir * 8.0 + side_dir,
-		line[0] - dir * 8.0 - side_dir]), color)
+		board.draw_circle(p, 4.5 * k, color)
+	var side_dir := dir.orthogonal() * 12.0 * k
+	board.draw_colored_polygon(PackedVector2Array([
+		line[0] + dir * 12.0 * k, line[0] - dir * 8.0 * k + side_dir,
+		line[0] - dir * 8.0 * k - side_dir]), color)
 
 
 func _draw_popup() -> void:
@@ -339,10 +464,15 @@ func _draw_popup() -> void:
 		for i in 3:
 			stars += "★ " if i < lives else "☆ "
 		_label(stars, r, 40, Color("#F59E0B"))
+		var below := Rect2(r.position.x, r.position.y + 48, r.size.x, 30)
+		if reward > 0:
+			_icon_label("+%d" % reward, below, 20, _ink(), "coin")
+		else:
+			_label("Coins already collected", below, 15, _ink())
 		r.position += step * 2
 		var last_level := level == LEVELS.size() - 1
 		if last_level:
-			_label("You cleared all levels!", Rect2(box.position.x, r.position.y - 56, 300, 40), 19, _ink())
+			_label("You cleared all levels!", Rect2(box.position.x, r.position.y - 32, 300, 28), 17, _ink())
 		_button(r, "Play from Level 1" if last_level else "Next Level", _next, true)
 		r.position += step
 		_button(r, "Replay", _restart)
@@ -355,19 +485,27 @@ func _draw_popup() -> void:
 # ---------- HOME SCREENS ----------
 
 func _draw_menu() -> void:
-	_label("Arrow Puzzle", Rect2(0, size.y * 0.12 + sin(clock * 2.0) * 7.0, size.x, 60), 46, Color.WHITE)
-	var r := Rect2(size.x / 2.0 - 120, size.y * 0.34, 240, 56)
+	if popup == "menu":
+		_draw_flying_arrows()
+		_draw_logo(Vector2(size.x / 2.0, size.y * 0.11 + sin(clock * 2.0) * 5.0))
+		_label("ARROW", Rect2(0, size.y * 0.18, size.x, 50), 50, Color.WHITE)
+		_label("PUZZLE", Rect2(0, size.y * 0.18 + 52, size.x, 50), 44, Color("#FFD23F"))
+	else:
+		_label("Arrow Puzzle", Rect2(0, size.y * 0.12, size.x, 60), 46, Color.WHITE)
+	var r := Rect2(size.x / 2.0 - 130, size.y * 0.34, 260, 56)
 	var step := Vector2(0, 70)
 
 	if popup == "menu":
+		r.position.y = size.y * 0.37
 		if played:
-			_button(r, "Continue (Level %d)" % (level + 1), _restart, true)
+			_menu_button(r, "Continue  •  Level %d" % (level + 1), "➤", _restart, true)
 			r.position += step
-		_button(r, "New Game", _ask_new_game, not played)
+		_menu_button(r, "New Game", "+", _ask_new_game, not played)
 		r.position += step
-		_button(r, "Settings", _go.bind("settings"))
+		_menu_button(r, "Settings", "⚙", _go.bind("settings"))
 		r.position += step
-		_button(r, "How to Play", _go.bind("help"))
+		_menu_button(r, "How to Play", "?", _go.bind("help"))
+		_draw_progress()
 		return
 
 	if popup == "settings":
@@ -405,19 +543,82 @@ func _ask_new_game() -> void:
 
 
 func _new_game() -> void:
-	level = 0
-	coins = 112
-	hints = 3
+	level = 70
 	played = true
 	_save()
 	_start()
 
 
+func _draw_arrow_icon(center: Vector2, dir: Vector2, length: float, color: Color) -> void:
+	var tip := center + dir * length * 0.5
+	var side := dir.orthogonal() * length * 0.25
+	draw_line(center - dir * length * 0.5, tip - dir * length * 0.2, color, length * 0.17, true)
+	draw_colored_polygon(PackedVector2Array([
+		tip, tip - dir * length * 0.35 + side, tip - dir * length * 0.35 - side]), color)
+
+
+func _draw_flying_arrows() -> void:
+	for i in 8:
+		var dir := Vector2.RIGHT if i % 2 == 0 else Vector2.LEFT
+		var x := fposmod(clock * (25 + i * 6) * dir.x + i * 113.0, size.x + 120.0) - 60.0
+		var y := size.y * (0.06 + i * 0.12)
+		_draw_arrow_icon(Vector2(x, y), dir, 46.0, Color(1, 1, 1, 0.1))
+
+
+func _draw_logo(center: Vector2) -> void:
+	draw_circle(center, 46.0 + sin(clock * 3.0) * 3.0, Color(1, 1, 1, 0.15))
+	draw_circle(center, 38.0, Color.WHITE)
+	_draw_arrow_icon(center, Vector2(1, -1).normalized(), 46.0, Color("#FF8A3D"))
+
+
+func _menu_button(rect: Rect2, value: String, icon: String, action: Callable, primary := false) -> void:
+	_button(rect, value, action, primary)
+	var center := Vector2(rect.position.x + 30, rect.get_center().y)
+	draw_circle(center, 17.0, Color.WHITE if primary else Color("#6A4CF5"))
+	_label(icon, Rect2(center - Vector2(17, 17), Vector2(34, 34)), 18,
+		Color("#FF8A3D") if primary else Color.WHITE)
+
+
+func _draw_progress() -> void:
+	var card := Rect2(size.x / 2.0 - 140, size.y - 110, 280, 78)
+	_box(card, _panel(), 20)
+	var done := level if played else 0
+	_label("Level %d of %d" % [level + 1, LEVELS.size()],
+		Rect2(card.position.x, card.position.y + 10, 150, 30), 15, _ink())
+	_icon_label(str(coins), Rect2(card.position.x + 160, card.position.y + 10, 110, 30),
+		16, _ink(), "coin")
+	if daily_text != "":
+		_icon_label(daily_text, Rect2(0, card.position.y - 36, size.x, 26), 16,
+			Color("#FFE27A"), "coin")
+	var bar := Rect2(card.position + Vector2(20, 50), Vector2(240, 12))
+	draw_rect(bar, Color(0.5, 0.55, 0.7, 0.3))
+	draw_rect(Rect2(bar.position, Vector2(bar.size.x * done / LEVELS.size(), 12)), Color("#16C784"))
+
+
 # ---------- INPUT AND ACTIONS ----------
 
 func _gui_input(event: InputEvent) -> void:
-	if not (event is InputEventMouseButton and event.pressed
-			and event.button_index == MOUSE_BUTTON_LEFT):
+	if event is InputEventMouseButton and event.pressed and popup == "":
+		if event.button_index == MOUSE_BUTTON_WHEEL_UP:
+			_set_zoom(zoom * 1.1, event.position)
+		elif event.button_index == MOUSE_BUTTON_WHEEL_DOWN:
+			_set_zoom(zoom / 1.1, event.position)
+	if event is InputEventMouseMotion and pressing and fingers.size() < 2:
+		if event.position.distance_to(press_at) > 12.0:
+			dragging = true
+		if dragging and popup == "" and Rect2(board.position, board.size).has_point(press_at):
+			pan += event.relative
+			_clamp_pan()
+		return
+	if not (event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT):
+		return
+	if event.pressed:
+		pressing = true
+		dragging = false
+		press_at = event.position
+		return
+	pressing = false
+	if dragging:
 		return
 	for b in buttons:
 		if b[0].has_point(event.position):
@@ -428,15 +629,18 @@ func _gui_input(event: InputEvent) -> void:
 	if popup != "" or lives <= 0:
 		return
 
+	if not Rect2(board.position, board.size).has_point(event.position):
+		return
+	var tap: Vector2 = event.position - board.position
 	var best: Dictionary = {}
-	var nearest := 24.0
+	var nearest := minf(cell * 0.45, 24.0)
 	for arrow in arrows:
 		if arrow.get("moving", false):
 			continue
 		var points: Array = arrow["points"]
 		for i in points.size() - 1:
-			var d: float = event.position.distance_to(Geometry2D.get_closest_point_to_segment(
-				event.position, _screen(points[i]), _screen(points[i + 1])))
+			var d: float = tap.distance_to(Geometry2D.get_closest_point_to_segment(
+				tap, _screen(points[i]), _screen(points[i + 1])))
 			if d < nearest:
 				nearest = d
 				best = arrow
@@ -494,6 +698,10 @@ func _hint() -> void:
 				message = "Not enough coins"
 				return
 			hinted = arrow
+			# Scroll the board so the hinted arrow is in view.
+			var head: Vector2i = arrow["points"][-1]
+			pan = board.size / 2.0 - Vector2(20, 20) - Vector2(head) * cell
+			_clamp_pan()
 			message = "Try the green arrow"
 			_save()
 			return
@@ -503,7 +711,7 @@ func _hint() -> void:
 func _blocked_at(arrow: Dictionary) -> int:
 	var points: Array = arrow["points"]
 	var dir: Vector2i = (points[-1] - points[-2]).sign()
-	for step in range(1, GRID + 1):
+	for step in range(1, grid + 1):
 		var p: Vector2i = points[-1] + dir * step
 		for other in arrows:
 			if is_same(other, arrow):
@@ -537,7 +745,7 @@ func _try_escape(arrow: Dictionary) -> void:
 		arrows.erase(arrow)
 		flying.append(arrow)
 		removed.append(arrow)
-		tween.tween_method(motion, 0.0, size.y + cell * 12, 1.2).set_ease(Tween.EASE_IN)
+		tween.tween_method(motion, 0.0, size.y + cell * grid, 1.2).set_ease(Tween.EASE_IN)
 		tween.tween_callback(_escaped.bind(arrow))
 	else:
 		message = "Blocked!"
@@ -569,8 +777,12 @@ func _returned(arrow: Dictionary) -> void:
 
 func _escaped(arrow: Dictionary) -> void:
 	flying.erase(arrow)
-	if arrows.is_empty() and flying.is_empty() and popup in ["", "pause"]:
+	if arrows.is_empty() and flying.is_empty() and lives > 0 and popup in ["", "pause"]:
 		popup = "win"
 		_play("win")
-		coins += 20
+		reward = 0
+		if level >= cleared:
+			reward = clampi(lives, 0, 3) * 10
+			cleared = level + 1
+			coins += reward
 		_save()
