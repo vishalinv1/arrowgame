@@ -43,7 +43,7 @@ _Add screenshots of the game here._
 |---|---|
 | App Name | Arrow Puzzle |
 | Package Name | `com.arrowpuzzle.studio.game` |
-| Version | 1.0 |
+| Version | 1.0.0 |
 | Platform | Android |
 | Category | Puzzle |
 | Price | Free |
