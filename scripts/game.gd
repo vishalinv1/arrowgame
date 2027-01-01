@@ -314,6 +314,8 @@ func _draw_popup() -> void:
 	var box := Rect2(size.x / 2.0 - 150, size.y / 2.0 - 250, 300, 500)
 	_box(box, _panel(), 28)
 	var titles := {"pause": "Paused", "win": "Level Complete!", "lose": "Out of Lives"}
+	if popup == "win" and level == LEVELS.size() - 1:
+		titles["win"] = "You Are a Master!"
 	_label(titles[popup], Rect2(box.position.x, box.position.y + 24, 300, 40), 28, _ink())
 	var r := Rect2(box.position.x + 30, box.position.y + 88, 240, 48)
 	var step := Vector2(0, 56)
@@ -339,6 +341,8 @@ func _draw_popup() -> void:
 		_label(stars, r, 40, Color("#F59E0B"))
 		r.position += step * 2
 		var last_level := level == LEVELS.size() - 1
+		if last_level:
+			_label("You cleared all levels!", Rect2(box.position.x, r.position.y - 56, 300, 40), 19, _ink())
 		_button(r, "Play from Level 1" if last_level else "Next Level", _next, true)
 		r.position += step
 		_button(r, "Replay", _restart)
