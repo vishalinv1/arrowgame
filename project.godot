@@ -11,6 +11,7 @@ config_version=5
 [application]
 
 config/name="ArrowPuzzle"
+config/version="1.0.1"
 run/main_scene="uid://pvfaxxx5qkq6"
 config/features=PackedStringArray("4.8", "GL Compatibility")
 boot_splash/show_image=false
